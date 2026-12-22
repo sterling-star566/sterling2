@@ -20,6 +20,8 @@ The former CACT model and native library are still present as legacy artifacts, 
 
 Running **Actions → Build Sterling Android APK → Run workflow** performs the pinned Hugging Face metadata/license check, downloads the exact model into the temporary CI runner, verifies its size and SHA-256, builds the shared inference engine for the host, and runs a genuine two-turn conversation test. The model weights are not uploaded as an artifact. The same workflow then builds the ARM64 debug APK.
 
+The current CI run passed the real two-turn host test: the model generated a first response and then answered `Nora` when asked for the name from conversation history. Host peak RSS was 601,336 KiB; this is not a measurement of Android memory use.
+
 A passing host inference test and APK build do not prove operation or RAM use on a Samsung phone. No Samsung-device or Airplane Mode test is claimed until run on that hardware.
 
 ## Build locally
