@@ -32,7 +32,10 @@ jobs:
         run: |
           sdkmanager "platform-tools" \
             "platforms;android-35" \
-            "build-tools;35.0.0"
+            "build-tools;35.0.0" \
+            "cmake;3.31.6" \
+            "ndk;29.0.13113456"
+          echo "$ANDROID_HOME/cmake/3.31.6/bin" >> "$GITHUB_PATH"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -95,6 +98,31 @@ jobs:
           if size != expected_size or sha256 != expected_sha256:
               raise SystemExit("Official model metadata does not match the pinned values")
           PY
+
+      - name: Download and verify model for host inference test
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true
+          MODEL_SIZE_BYTES: '491400032'
+          MODEL_SHA256: 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+        run: |
+          model="$RUNNER_TEMP/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          curl --fail --location --retry 3 --retry-delay 2 "$MODEL_URL" --output "$model"
+          echo "$MODEL_SHA256  $model" | sha256sum --check
+          actual_size="$(stat --format=%s "$model")"
+          test "$actual_size" = "$MODEL_SIZE_BYTES"
+          echo "Verified model: $actual_size bytes"
+
+      - name: Build and run genuine two-turn host inference
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cmake -S app/src/main/cpp -B "$RUNNER_TEMP/sterling-host-build" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/sterling-host-build" \
+            --target sterling_llama_smoke --parallel 2
+          /usr/bin/time -v \
+            "$RUNNER_TEMP/sterling-host-build/sterling_llama_smoke" \
+            "$RUNNER_TEMP/qwen2.5-0.5b-instruct-q4_k_m.gguf"
 
       - name: Build Sterling
         run: gradle --no-daemon :app:assembleDebug

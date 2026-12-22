@@ -1,8 +1,11 @@
 package com.sterling.app
 
 import android.os.Bundle
+import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -27,7 +30,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -45,25 +50,74 @@ data class ChatLine(val fromUser: Boolean, val body: String)
 
 class MainActivity : ComponentActivity() {
     private lateinit var assistant: LocalAssistant
+    private lateinit var modelStore: LocalModelStore
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        assistant = LocalAssistant(this)
-        setContent { SterlingApp(assistant, getSharedPreferences("sterling_chat", MODE_PRIVATE)) }
+        assistant = LocalAssistant()
+        modelStore = LocalModelStore(this)
+        setContent {
+            SterlingApp(
+                assistant,
+                modelStore,
+                contentResolver,
+                getSharedPreferences("sterling_chat", MODE_PRIVATE)
+            )
+        }
     }
 }
 
 @Composable
-private fun SterlingApp(engine: LocalAssistant, prefs: android.content.SharedPreferences) {
+private fun SterlingApp(
+    engine: LocalAssistant,
+    modelStore: LocalModelStore,
+    contentResolver: android.content.ContentResolver,
+    prefs: android.content.SharedPreferences
+) {
     val scope = rememberCoroutineScope()
     var lines by remember { mutableStateOf(loadLines(prefs)) }
     var draft by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf(engine.status) }
+    var status by remember { mutableStateOf("Checking for the verified offline model…") }
+    var installJob by remember { mutableStateOf<Job?>(null) }
+    val modelProgress by modelStore.progress.collectAsState()
     val focus = LocalFocusManager.current
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) installJob = scope.launch { installModel(uri, modelStore, contentResolver, engine) { status = it } }
+    }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { engine.initialize() }
-        status = engine.status
+        val modelFile = withContext(Dispatchers.IO) { modelStore.verifiedModel() }
+        if (modelFile == null) {
+            status = "Offline model not installed. Download or import the verified GGUF to begin."
+        } else {
+            status = "Loading the verified Qwen model…"
+            withContext(Dispatchers.IO) { engine.initialize(modelFile) }
+            status = engine.status
+        }
+    }
+
+    fun beginInstall(uri: Uri? = null) {
+        if (installJob?.isActive == true) return
+        installJob = scope.launch {
+            try {
+                status = if (uri == null) "Downloading the verified Qwen model…" else "Importing and verifying the selected GGUF…"
+                val file = if (uri == null) {
+                    modelStore.download()
+                } else {
+                    modelStore.import(uri, contentResolver)
+                }
+                status = "Model verified. Initialising llama.cpp…"
+                withContext(Dispatchers.IO) { engine.initialize(file) }
+                status = engine.status
+            } catch (cancelled: CancellationException) {
+                status = "Model installation cancelled"
+                throw cancelled
+            } catch (failure: Exception) {
+                status = "Model setup failed: ${failure.message ?: failure.javaClass.simpleName}"
+            } finally {
+                installJob = null
+            }
+        }
     }
 
     fun persist(items: List<ChatLine>) {
@@ -73,20 +127,43 @@ private fun SterlingApp(engine: LocalAssistant, prefs: android.content.SharedPre
     }
     fun send() {
         val text = draft.trim()
-        if (text.isEmpty() || busy) return
+        if (text.isEmpty() || busy || !engine.ready) return
         draft = ""
         focus.clearFocus()
         val updated = lines + ChatLine(true, text)
         lines = updated
         persist(updated)
         busy = true
+        val responseIndex = updated.size
         scope.launch {
-            val response = withContext(Dispatchers.IO) {
-                try { engine.reply(updated.map { it.fromUser to it.body }) }
-                catch (t: Throwable) { "I couldn't generate a reply with the local model. ${t.message ?: "Please check the model status."}" }
+            val response = try {
+                withContext(Dispatchers.IO) {
+                    engine.reply(updated.map { it.fromUser to it.body }) { partial ->
+                        scope.launch(Dispatchers.Main) {
+                            if (responseIndex < lines.size) {
+                                val streamed = lines.toMutableList()
+                                streamed[responseIndex] = ChatLine(false, partial)
+                                lines = streamed
+                                persist(streamed)
+                            } else {
+                                val streamed = lines + ChatLine(false, partial)
+                                lines = streamed
+                                persist(streamed)
+                            }
+                        }
+                    }
+                }
+            } catch (failure: Exception) {
+                "Local inference error: ${failure.message ?: failure.javaClass.simpleName}"
             }
-            lines = lines + ChatLine(false, response)
-            persist(lines)
+            val completed = lines.toMutableList()
+            if (responseIndex < completed.size) {
+                completed[responseIndex] = ChatLine(false, response)
+            } else {
+                completed.add(ChatLine(false, response))
+            }
+            lines = completed
+            persist(completed)
             busy = false
             status = engine.status
         }
@@ -103,7 +180,7 @@ private fun SterlingApp(engine: LocalAssistant, prefs: android.content.SharedPre
                     Text("STERLING", fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, color = White)
                     Text("PERSONAL INTELLIGENCE", fontSize = 9.sp, letterSpacing = 1.4.sp, color = Muted)
                 }
-                IconButton(onClick = { lines = emptyList(); persist(lines) }) {
+                IconButton(onClick = { lines = emptyList(); persist(lines) }, enabled = !busy) {
                     Icon(Icons.Default.DeleteOutline, "Clear conversation", tint = Muted)
                 }
             }
@@ -111,7 +188,7 @@ private fun SterlingApp(engine: LocalAssistant, prefs: android.content.SharedPre
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(if (engine.ready) Color(0xFF55D6A4) else Color(0xFFFFB65E)))
                 Spacer(Modifier.width(8.dp))
-                Text(if (engine.ready) "ON-DEVICE · OFFLINE" else "INITIALISING LOCAL MODEL", color = Muted, fontSize = 10.sp, letterSpacing = 1.sp)
+                Text(if (engine.ready) "ON-DEVICE · OFFLINE" else "LOCAL MODEL NOT READY", color = Muted, fontSize = 10.sp, letterSpacing = 1.sp)
             }
             if (lines.isEmpty()) {
                 Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 25.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.Start) {
@@ -153,20 +230,85 @@ private fun SterlingApp(engine: LocalAssistant, prefs: android.content.SharedPre
                     if (busy) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp, color = Violet); Spacer(Modifier.width(10.dp)); Text("Thinking locally…", color = Muted, fontSize = 12.sp) } }
                 }
             }
+            if (!engine.ready) {
+                Surface(
+                    color = Panel,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color(0xFF292F40)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("OFFLINE MODEL SETUP", color = Violet, fontSize = 10.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        Text(status, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                        if (modelProgress.active) {
+                            Spacer(Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                progress = { modelProgress.fraction },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = Violet,
+                                trackColor = Panel2
+                            )
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                "${modelProgress.downloadedBytes / 1_000_000} / ${modelProgress.totalBytes / 1_000_000} MB",
+                                color = Muted,
+                                fontSize = 10.sp,
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                            TextButton(onClick = { installJob?.cancel() }, modifier = Modifier.align(Alignment.End)) {
+                                Text("Cancel", color = Violet)
+                            }
+                        } else {
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { beginInstall() }, colors = ButtonDefaults.buttonColors(containerColor = Violet)) {
+                                    Text("Download 491 MB", color = White)
+                                }
+                                OutlinedButton(onClick = { modelPicker.launch(arrayOf("*/*")) }) {
+                                    Text("Import GGUF", color = White)
+                                }
+                            }
+                            Text("The model is stored privately on this device and verified with SHA-256.", color = Muted, fontSize = 10.sp, lineHeight = 14.sp)
+                        }
+                    }
+                }
+            }
             Surface(color = Panel, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp), border = BorderStroke(1.dp, Color(0xFF252B3A))) {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 12.dp)) {
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(17.dp)).background(Panel2).padding(start = 15.dp, end = 7.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                         BasicTextField(value = draft, onValueChange = { draft = it }, modifier = Modifier.weight(1f).padding(vertical = 9.dp), textStyle = androidx.compose.ui.text.TextStyle(color = White, fontSize = 14.sp), cursorBrush = SolidColor(Violet), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { send() }), decorationBox = { inner -> if (draft.isEmpty()) Text("Message Sterling…", color = Muted, fontSize = 14.sp); inner() })
                         Spacer(Modifier.width(8.dp))
-                        IconButton(onClick = { send() }, enabled = draft.isNotBlank() && !busy, modifier = Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)).background(if (draft.isNotBlank() && !busy) Violet else Color(0xFF303548))) {
+                        IconButton(onClick = { send() }, enabled = draft.isNotBlank() && !busy && engine.ready, modifier = Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)).background(if (draft.isNotBlank() && !busy && engine.ready) Violet else Color(0xFF303548))) {
                             Icon(Icons.Default.ArrowUpward, "Send message", tint = White)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text(if (engine.ready) "Your conversation stays on this device" else status, color = Muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
+                    Text(if (engine.ready) "Your conversation stays on this device" else "Install the local model to start chatting", color = Muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
                 }
             }
         }
+    }
+}
+
+private suspend fun installModel(
+    uri: Uri,
+    modelStore: LocalModelStore,
+    contentResolver: android.content.ContentResolver,
+    engine: LocalAssistant,
+    updateStatus: (String) -> Unit
+) {
+    try {
+        updateStatus("Importing and verifying the selected GGUF…")
+        val model = modelStore.import(uri, contentResolver)
+        updateStatus("Model verified. Initialising llama.cpp…")
+        withContext(Dispatchers.IO) { engine.initialize(model) }
+        updateStatus(engine.status)
+    } catch (cancelled: CancellationException) {
+        updateStatus("Model import cancelled")
+        throw cancelled
+    } catch (failure: Exception) {
+        updateStatus("Model setup failed: ${failure.message ?: failure.javaClass.simpleName}")
     }
 }
 

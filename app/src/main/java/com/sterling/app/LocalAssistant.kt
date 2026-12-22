@@ -1,49 +1,62 @@
 package com.sterling.app
 
-import android.content.Context
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
-import java.io.FileInputStream
+import java.io.File
 
-class LocalAssistant(private val context: Context) {
-    @Volatile var ready: Boolean = false
-        private set
-    @Volatile var status: String = "Starting local model…"
+class LocalAssistant {
+    @Volatile
+    var ready: Boolean = false
         private set
 
-    fun initialize() {
-        try {
-            val model = context.assets.open("needle3.cact").use { it.readBytes() }
-            val direct = ByteBuffer.allocateDirect(model.size)
-            direct.put(model).flip()
-            val load = NeedleEngine.nLoad(direct, model.size.toLong())
-            if (load != 0) error("Model load returned $load: ${NeedleEngine.nError()}")
-            val init = NeedleEngine.nInit(
-                "You are Sterling, a thoughtful, capable offline AI assistant. Have a natural, friendly conversation. Answer the user's actual question directly. Ask a brief follow-up when useful. Be honest about uncertainty and about what you can do offline. Do not pretend to execute phone actions. Only discuss an action when the user clearly asks for one. Keep answers clear and useful.",
-                "[]"
-            )
-            if (init != 0) error("Engine initialisation returned $init: ${NeedleEngine.nError()}")
+    @Volatile
+    var status: String = "Waiting for the offline model"
+        private set
+
+    fun initialize(modelFile: File): Boolean {
+        return try {
+            if (!modelFile.isFile || modelFile.length() != LocalModelStore.MODEL_SIZE_BYTES) {
+                error("Verified model file is missing or has an invalid size")
+            }
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+            if (!LlamaNative.nativeLoad(modelFile.absolutePath, 2048, threads)) {
+                error(LlamaNative.nativeLastError().ifBlank { "llama.cpp model loading failed" })
+            }
             ready = true
-            status = "Offline model ready"
-        } catch (t: Throwable) {
+            status = "Qwen 2.5 · llama.cpp · on-device"
+            true
+        } catch (failure: Throwable) {
             ready = false
-            status = "Local model unavailable: ${t.message ?: t.javaClass.simpleName}"
+            status = "Local model unavailable: ${failure.message ?: failure.javaClass.simpleName}"
+            false
         }
     }
 
-    @Synchronized fun reply(history: List<Pair<Boolean, String>>): String {
+    @Synchronized
+    fun reply(
+        history: List<Pair<Boolean, String>>,
+        onUpdate: (String) -> Unit
+    ): String {
         check(ready) { status }
-        val prompt = buildString {
-            append("Conversation:\n")
-            history.takeLast(12).forEach { (user, text) ->
-                append(if (user) "User: " else "Sterling: ")
-                append(text.trim())
-                append('\n')
-            }
-            append("Sterling: ")
+        val messages = mutableListOf(
+            "system" to "You are Sterling, a thoughtful, capable offline AI assistant. " +
+                "Have a natural, friendly conversation and answer the user's actual question directly. " +
+                "Be honest about uncertainty. Do not claim to perform phone actions."
+        )
+        history.takeLast(12).forEach { (fromUser, text) ->
+            messages += (if (fromUser) "user" else "assistant") to text.trim()
         }
-        val result = NeedleEngine.nComplete(prompt, 220).trim()
-        if (result.isBlank()) error("The local model returned an empty response. ${NeedleEngine.nError()}")
-        return result.substringBefore("\nUser:").trim()
+        val streamUpdate = onUpdate
+        val response = LlamaNative.nativeGenerate(
+            messages.map { it.first }.toTypedArray(),
+            messages.map { it.second }.toTypedArray(),
+            220,
+            object : LlamaStreamListener {
+                override fun onUpdate(fullText: String) = streamUpdate(fullText)
+            }
+        )?.trim().orEmpty()
+        if (response.isBlank()) {
+            val diagnostic = LlamaNative.nativeLastError().ifBlank { "unknown native inference error" }
+            error("Local inference failed: $diagnostic")
+        }
+        return response
     }
 }

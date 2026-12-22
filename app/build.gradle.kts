@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.sterling.app"
     compileSdk = 35
+    ndkVersion = "29.0.13113456"
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -18,6 +19,17 @@ android {
         versionCode = 2
         versionName = "2.0.0"
         ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
     }
     buildFeatures { compose = true }
     kotlinOptions { jvmTarget = "17" }
