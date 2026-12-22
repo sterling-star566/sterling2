@@ -1,53 +1,36 @@
-# Sterling Offline — Android Studio source project
+# Sterling Offline — Android
 
-This is a source-level redesign of the uploaded Sterling APK. It changes the product flow so the chat is the home screen and phone/task execution is not the default interaction.
+Sterling is a native Android chat app with a futuristic Compose interface, persistent on-device conversation history, and a local inference runtime. Conversation generation does not use a cloud API.
 
-## What is included
+## Offline model and runtime
 
-- Native Android / Jetpack Compose chat UI with a restrained futuristic visual system.
-- Persistent on-device conversation history (SharedPreferences; no account or network required for history).
-- JNI bridge to the exact `libsterling_needle.so` ARM64 library extracted from the uploaded APK.
-- The exact `needle3.cact` asset extracted from the uploaded APK.
-- Model initialisation and generation are run off the UI thread; model errors are shown rather than silently pretending a reply was generated.
+- Runtime: llama.cpp, pinned to commit `7b923e60af99239b876f33c192b736623ab573cf` (release `v1.2.0`).
+- Model: `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, file `qwen2.5-0.5b-instruct-q4_k_m.gguf`.
+- Model revision: `9217f5db79a29953eb74d5343926648285ec7e67`.
+- License: Apache-2.0 for the model; MIT for llama.cpp.
+- Expected model size: 491,400,032 bytes (about 469 MiB); pinned SHA-256: `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`.
+- The model is not packaged in the APK. Sterling offers a first-run download or local GGUF import, stores it in app-private no-backup storage, then validates exact size and SHA-256 before loading.
+- The Android app requests Internet access only to download the optional model file. Importing the model and all inference work offline.
+- The Android native build targets `arm64-v8a`, NDK `29.0.13113456`, CMake `3.31.6`, and Android API 26+. The initial inference context is 2,048 tokens; actual device RAM use and performance must be measured on target hardware.
+- Chat history is retained locally and included with the model's native chat template to support multi-turn conversation. Older complete turns are removed from the prompt when needed to fit the context window; the saved history is preserved.
 
-## Important model compatibility finding
+The former CACT model and native library are still present as legacy artifacts, but Sterling's conversation path no longer calls them. They should only be removed after the replacement has been validated on Android.
 
-The uploaded package contains a 35 MB `needle3.cact` file and `libsterling_needle.so`. The native library includes an explicit diagnostic stating that it reads `.cact` format v2 and rejects format-v1 checkpoints. The included checkpoint must be tested on-device; if it reports that format mismatch, the existing asset cannot power genuine local conversation with this native engine. A compatible v2 checkpoint (or the matching v1 engine) is required. This project intentionally does **not** substitute scripted replies and label them AI.
+## Validation
 
-## Build
+Running **Actions → Build Sterling Android APK → Run workflow** performs the pinned Hugging Face metadata/license check, downloads the exact model into the temporary CI runner, verifies its size and SHA-256, builds the shared inference engine for the host, and runs a genuine two-turn conversation test. The model weights are not uploaded as an artifact. The same workflow then builds the ARM64 debug APK.
 
-1. Open this folder in Android Studio (current stable; Android SDK 35 installed).
-2. Allow Gradle sync to download the AndroidX / Compose dependencies.
-3. Connect an ARM64 Android device (the uploaded native library only contains `arm64-v8a`).
-4. Select **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-5. The debug APK will be at `app/build/outputs/apk/debug/app-debug.apk`.
+A passing host inference test and APK build do not prove operation or RAM use on a Samsung phone. No Samsung-device or Airplane Mode test is claimed until run on that hardware.
 
-The current execution environment has no Android SDK or Gradle installation, so a rebuilt, installable APK could not be compiled here. The uploaded APK is preserved as `original-app-debug.apk` for reference and is not falsely presented as the redesigned build.
+## Build locally
 
-## Package / device
+Open the project in Android Studio with Android SDK 35, NDK `29.0.13113456`, and CMake `3.31.6` installed. Gradle builds the pinned llama.cpp dependency through CMake. The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+
+The APK includes the native runtime, not the 491 MB model. Install the app, then download the model while online or import a verified copy. Once installed, turn off connectivity and use the chat normally; inference itself has no network dependency.
+
+## Package
 
 - Application ID: `com.sterling.app`
 - Minimum Android: 8.0 (API 26)
-- Native ABI: ARM64 only
+- Native ABI: ARM64 (`arm64-v8a`)
 - App label: Sterling
-
-## Next engineering step
-
-Verify the model format on the target device. If incompatible, replace the bundled checkpoint with a v2 `.cact` model supported by this engine, then validate conversational quality, context retention, memory use and thermal performance on the target tablet before distributing an APK.
-
-## Build automatically with GitHub Actions
-
-This repository includes `.github/workflows/android.yml`. After pushing the project to GitHub:
-
-1. Open the repository's **Actions** tab.
-2. Select **Build Sterling Android APK**.
-3. Select **Run workflow** (or push a commit to `main`).
-4. Open the completed workflow run.
-5. Under **Artifacts**, download `sterling-debug-apk` and extract `app-debug.apk`.
-6. Transfer the APK to an ARM64 Android device and install it. Android may ask you to allow installation from the app used to open the APK.
-
-The workflow compiles the Android project and publishes the APK as a short-lived GitHub Actions artifact. A successful compile does not prove the bundled native model can initialise or generate good conversational replies; that must still be tested on the tablet. The workflow does not upload signing keys or create a Play Store release.
-
-## Put this project on GitHub
-
-Create a new **private** repository if you want to keep the bundled APK and model private. Upload the contents of this folder (including the hidden `.github` folder) to the repository root. Do not upload passwords, API keys, signing keystores, or other secrets.
